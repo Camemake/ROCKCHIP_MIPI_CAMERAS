@@ -96,6 +96,138 @@ static int mira220_write16(struct mira220 *m, u16 addr, u16 val)
 	return ret == 1 ? 0 : (ret < 0 ? ret : -EIO);
 }
 
+static int mira220_read(struct mira220 *m, u16 addr, u8 *val)
+{
+	u8 buf[2] = { addr >> 8, addr & 0xff };
+	struct i2c_msg msgs[2] = {
+		{
+			.addr = m->client->addr,
+			.flags = 0,
+			.len = 2,
+			.buf = buf,
+		},
+		{
+			.addr = m->client->addr,
+			.flags = I2C_M_RD,
+			.len = 1,
+			.buf = val,
+		},
+	};
+	int ret = i2c_transfer(m->client->adapter, msgs, 2);
+
+	return ret == 2 ? 0 : (ret < 0 ? ret : -EIO);
+}
+
+#define MIRA220_OTP_CMD		0x0080
+#define MIRA220_OTP_CMD_UP	0x04
+#define MIRA220_OTP_CMD_DOWN	0x08
+#define MIRA220_OTP_CMD_READ	0x02
+#define MIRA220_OTP_ADDR	0x0086
+#define MIRA220_OTP_DATA	0x0082
+
+static int mira220_otp_power_on(struct mira220 *m)
+{
+	int ret = mira220_write(m, MIRA220_OTP_CMD, MIRA220_OTP_CMD_UP);
+
+	if (!ret)
+		usleep_range(100, 200);
+	return ret;
+}
+
+static int mira220_otp_power_off(struct mira220 *m)
+{
+	return mira220_write(m, MIRA220_OTP_CMD, MIRA220_OTP_CMD_DOWN);
+}
+
+static int mira220_otp_read_byte(struct mira220 *m, u8 otp_addr, u8 offset,
+				 u8 *val)
+{
+	int ret;
+
+	if (offset > 3)
+		return -EINVAL;
+	ret = mira220_write(m, MIRA220_OTP_ADDR, otp_addr);
+	if (ret)
+		return ret;
+	ret = mira220_write(m, MIRA220_OTP_CMD, MIRA220_OTP_CMD_READ);
+	if (ret)
+		return ret;
+	usleep_range(50, 100);
+	return mira220_read(m, MIRA220_OTP_DATA + offset, val);
+}
+
+static int mira220_otp_restore(struct mira220 *m)
+{
+	static const u16 trim_regs[] = {
+		0x4015, 0x4016, 0x4017, 0x4018, 0x403b, 0x4040, 0x4041,
+		0x4042, 0x402a, 0x4029, 0x4009,
+	};
+	u8 val, rev, b[8], dark0, dark1;
+	unsigned int i;
+	int ret;
+
+	ret = mira220_otp_power_on(m);
+	if (ret) {
+		dev_err(&m->client->dev, "otp power-on %d\n", ret);
+		return ret;
+	}
+
+	ret = mira220_otp_read_byte(m, 0x1d, 0, &val);
+	if (ret) {
+		dev_err(&m->client->dev, "otp programmed-flag %d\n", ret);
+		goto out;
+	}
+	if (val == 0xff) {
+		dev_info(&m->client->dev, "otp not programmed, skip trims\n");
+		goto out;
+	}
+
+	for (i = 0; i < ARRAY_SIZE(trim_regs); i++) {
+		ret = mira220_otp_read_byte(m, (u8)i, 0, &val);
+		if (ret) {
+			dev_err(&m->client->dev, "otp read %u %d\n", i, ret);
+			goto out;
+		}
+		ret = mira220_write(m, trim_regs[i], val);
+		if (ret) {
+			dev_err(&m->client->dev, "otp write 0x%04x %d\n",
+				trim_regs[i], ret);
+			goto out;
+		}
+	}
+
+	ret = mira220_otp_read_byte(m, 0x0d, 0, &val);
+	if (ret)
+		goto out;
+	ret = mira220_write(m, 0x403e, val);
+	if (ret)
+		goto out;
+
+	if (mira220_otp_read_byte(m, 0x3a, 0, &rev) ||
+	    mira220_otp_read_byte(m, 0x0e, 0, &dark0) ||
+	    mira220_otp_read_byte(m, 0x0e, 1, &dark1) ||
+	    mira220_otp_read_byte(m, 0x25, 0, &b[0]) ||
+	    mira220_otp_read_byte(m, 0x1e, 0, &b[1]) ||
+	    mira220_otp_read_byte(m, 0x1e, 1, &b[2]) ||
+	    mira220_otp_read_byte(m, 0x1e, 2, &b[3]) ||
+	    mira220_otp_read_byte(m, 0x1d, 0, &b[4]) ||
+	    mira220_otp_read_byte(m, 0x1d, 1, &b[5]) ||
+	    mira220_otp_read_byte(m, 0x1d, 2, &b[6]) ||
+	    mira220_otp_read_byte(m, 0x1d, 3, &b[7])) {
+		dev_info(&m->client->dev, "otp trims restored\n");
+		ret = 0;
+		goto out;
+	}
+	dev_info(&m->client->dev,
+		 "otp trims restored id %02X:%02X:%02X:%02X:%02X:%02X:%02X:%02X rev 0x%02x dark %u\n",
+		 b[7], b[6], b[5], b[4], b[3], b[2], b[1], b[0], rev,
+		 (u16)dark1 << 8 | dark0);
+	ret = 0;
+out:
+	mira220_otp_power_off(m);
+	return ret;
+}
+
 static int mira220_load_init(struct mira220 *m)
 {
 	unsigned int i;
@@ -227,6 +359,11 @@ static int mira220_s_stream(struct v4l2_subdev *sd, int on)
 		ret = mira220_load_init(m);
 		if (ret) {
 			dev_err(&m->client->dev, "init regs %d\n", ret);
+			return ret;
+		}
+		ret = mira220_otp_restore(m);
+		if (ret) {
+			dev_err(&m->client->dev, "otp restore %d\n", ret);
 			return ret;
 		}
 		ret = mira220_start(m);

@@ -23,6 +23,8 @@ Camemake's European headquarters is in Berlare, Belgium. Offices are on the [abo
 
 The Mira220 has no analog gain. Register `0x107d` is VSTART, the top of the window. This driver writes `0` there so the full 1600×1400 frame starts at the origin. Do not write a gain code to `0x107d`.
 
+After the init list, and before stream-on, the driver powers the OTP, copies programmed trim bytes into the analog registers, and powers the OTP down. An unprogrammed OTP (`0x1d` reads `0xff`) skips that copy.
+
 The driver tells the receiver the pixel order is BGGR (`SBGGR10_1X10`, Aura fourcc `BG10`). The module notes from the Ego say the OTP pattern is GRBG (`SGRBG`). On this CIF, GRBG is `BA10`, not `BG10`. Those two files do not agree. Read the format the capture node lists, and check the picture, before you treat the colors as settled.
 
 On a module that already has a crystal, leave that pin alone. Driving the SoC clock onto it clamps the crystal and the sensor stops answering. The `xvclk` in the overlay only satisfies the driver's clock request.
